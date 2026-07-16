@@ -81,6 +81,8 @@ go build -o mcp-database.exe .
 
 The Dameng driver is stored in the project `dm` directory as an independent local Go module. Keep that directory when building from source; the compiled executable does not need the driver source at runtime.
 
+On macOS, the Dameng driver supports standard connections and its built-in encryption algorithms, but it does not support third-party cipher plugins configured through `cipherPath`. If a server requires an external cipher algorithm, the connection fails with an explicit unsupported error; encryption is never silently downgraded.
+
 ## Run
 
 By default, the server reads `config.yaml` from the current working directory:
