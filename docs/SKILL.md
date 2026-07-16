@@ -4,7 +4,7 @@
 
 ## 服务能力
 
-该服务通过 MCP stdio 工具暴露数据库访问能力。服务会从 YAML 配置文件读取数据库实例，目前支持 Oracle、MySQL 和 PostgreSQL 数据库连接。
+该服务通过 MCP stdio 工具暴露数据库访问能力。服务会从 YAML 配置文件读取数据库实例，目前支持 Oracle、MySQL、PostgreSQL 和达梦数据库连接。
 
 可用工具：
 
@@ -17,6 +17,7 @@
 - Oracle：`oracle`
 - MySQL：`mysql`
 - PostgreSQL：`postgresql`、`postgres`、`pg`
+- 达梦：`dameng`、`dm`
 
 ## 配置规则
 
@@ -77,4 +78,4 @@
 }
 ```
 
-MySQL 和 PostgreSQL 查询参数应使用目标数据库自身支持的 SQL 写法，例如 MySQL 的 `?` 占位符或 PostgreSQL 的 `$1` 占位符；通过 MCP 工具直接执行的查询通常应写成完整 SQL 文本。
+MySQL、PostgreSQL 和达梦查询参数应使用目标数据库自身支持的 SQL 写法，例如 MySQL 的 `?`、PostgreSQL 的 `$1` 或达梦的 `:1` 占位符；通过 MCP 工具直接执行的查询通常应写成完整 SQL 文本。

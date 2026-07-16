@@ -130,7 +130,10 @@ func utilExecuteSelect(manager *db.InstanceManager) server.ToolHandlerFunc {
 			resp["meta"] = "Result was truncated to 50 rows to prevent context overflow. Please use pagination or stronger WHERE conditions if you need specific records."
 		}
 
-		jsonBytes, _ := json.MarshalIndent(resp, "", "  ")
+		jsonBytes, err := json.MarshalIndent(resp, "", "  ")
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("JSON Encode Error: %v", err)), nil
+		}
 		return mcp.NewToolResultText(string(jsonBytes)), nil
 	}
 }
@@ -160,7 +163,10 @@ func utilDescribe(manager *db.InstanceManager) server.ToolHandlerFunc {
 			return mcp.NewToolResultError(fmt.Sprintf("DB Error: %v", err)), nil
 		}
 
-		jsonBytes, _ := json.MarshalIndent(info, "", "  ")
+		jsonBytes, err := json.MarshalIndent(info, "", "  ")
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("JSON Encode Error: %v", err)), nil
+		}
 		return mcp.NewToolResultText(string(jsonBytes)), nil
 	}
 }

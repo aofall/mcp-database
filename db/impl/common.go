@@ -83,3 +83,51 @@ func executeSelect(ctx context.Context, db *sql.DB, query string, maxRows int) (
 
 	return columns, results, truncated, nil
 }
+
+func formatRowsAsTSV(rows *sql.Rows) (string, error) {
+	columns, err := rows.Columns()
+	if err != nil {
+		return "", err
+	}
+
+	var builder strings.Builder
+	builder.WriteString(strings.Join(columns, "\t"))
+	builder.WriteString("\n")
+
+	for rows.Next() {
+		values := make([]any, len(columns))
+		valuePtrs := make([]any, len(columns))
+		for i := range columns {
+			valuePtrs[i] = &values[i]
+		}
+		if err := rows.Scan(valuePtrs...); err != nil {
+			return "", err
+		}
+
+		for i, value := range values {
+			if i > 0 {
+				builder.WriteString("\t")
+			}
+			builder.WriteString(formatExplainValue(value))
+		}
+		builder.WriteString("\n")
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+
+	return builder.String(), nil
+}
+
+func formatExplainValue(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return "NULL"
+	case []byte:
+		return string(v)
+	case time.Time:
+		return v.Format(time.RFC3339)
+	default:
+		return fmt.Sprint(v)
+	}
+}

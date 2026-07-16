@@ -19,6 +19,14 @@ instances:
     database: "YOUR_DATABASE"
     charset: "utf8mb4"
 
+  dev_dameng:
+    # Supported values: "dameng", "dm"
+    type: "dameng"
+    user: "YOUR_USERNAME"
+    password: "YOUR_PASSWORD"
+    host: "127.0.0.1"
+    port: 5236
+
   dev_postgresql:
     # Supported values: "postgresql", "postgres", "pg"
     type: "postgresql"

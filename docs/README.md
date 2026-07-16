@@ -8,7 +8,7 @@
 - Execute `SELECT` or `WITH` queries through the `execute_select` tool.
 - Inspect table or view columns through the `describe_object` tool.
 - Get SQL execution plans through the `get_execution_plan` tool.
-- Supports Oracle, MySQL, and PostgreSQL databases.
+- Supports Oracle, MySQL, PostgreSQL, and Dameng databases.
 - Return at most 50 rows by default to reduce context overflow risk.
 
 ## Requirements
@@ -54,6 +54,13 @@ instances:
     port: 5432
     database: "YOUR_DATABASE"
     sslMode: "disable"
+
+  dev_dm:
+    type: "dameng"
+    user: "YOUR_USERNAME"
+    password: "YOUR_PASSWORD"
+    host: "127.0.0.1"
+    port: 5236
 ```
 
 Supported database types:
@@ -61,6 +68,7 @@ Supported database types:
 - Oracle: `oracle`
 - MySQL: `mysql`
 - PostgreSQL: `postgresql`, `postgres`, `pg`
+- Dameng: `dameng`, `dm`
 
 `examples\example-config.yaml` should contain placeholders only and is safe to commit. `config.yaml` contains real database usernames, passwords, hosts, and service names. It is ignored by `.gitignore` and must never be committed.
 
@@ -70,6 +78,8 @@ Supported database types:
 go mod tidy
 go build -o mcp-database.exe .
 ```
+
+The Dameng driver is stored in the project `dm` directory as an independent local Go module. Keep that directory when building from source; the compiled executable does not need the driver source at runtime.
 
 ## Run
 

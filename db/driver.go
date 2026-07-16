@@ -52,6 +52,10 @@ type PostgreSQLConfig struct {
 	SSLMode      string `yaml:"sslMode" json:"sslMode"`
 }
 
+type DamengConfig struct {
+	CommonConfig `yaml:",inline" json:",inline"`
+}
+
 // NewDriver 工厂方法：根据类型实例化具体的驱动
 func NewDriver(node yaml.Node) (DBDriver, string, error) {
 	var common CommonConfig
@@ -102,8 +106,18 @@ func NewDriver(node yaml.Node) (DBDriver, string, error) {
 			SSLMode:  cfg.SSLMode,
 		})
 		return driver, dbType, err
-	// case "dameng":
-	// 	return NewDamengDriver(cfg) // 暂缓开发，预留扩展点
+	case "dameng", "dm":
+		var cfg DamengConfig
+		if err := node.Decode(&cfg); err != nil {
+			return nil, dbType, fmt.Errorf("decode dameng config: %w", err)
+		}
+		driver, err := impl.NewDamengDriver(impl.DamengConfig{
+			User:     cfg.User,
+			Password: cfg.Password,
+			Host:     cfg.Host,
+			Port:     cfg.Port,
+		})
+		return driver, dbType, err
 	default:
 		return nil, dbType, fmt.Errorf("unsupported database type: %s", common.Type)
 	}

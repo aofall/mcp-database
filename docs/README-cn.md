@@ -8,7 +8,7 @@
 - 通过 `execute_select` 工具执行 `SELECT` 或 `WITH` 查询。
 - 通过 `describe_object` 工具查看表或视图的字段结构。
 - 通过 `get_execution_plan` 工具获取 SQL 执行计划。
-- 支持 Oracle、MySQL 和 PostgreSQL 数据库。
+- 支持 Oracle、MySQL、PostgreSQL 和达梦数据库。
 - 查询结果默认最多返回 50 行，避免上下文过大。
 
 ## 环境要求
@@ -54,6 +54,13 @@ instances:
     port: 5432
     database: "YOUR_DATABASE"
     sslMode: "disable"
+
+  dev_dm:
+    type: "dameng"
+    user: "YOUR_USERNAME"
+    password: "YOUR_PASSWORD"
+    host: "127.0.0.1"
+    port: 5236
 ```
 
 数据库类型支持：
@@ -61,6 +68,7 @@ instances:
 - Oracle：`oracle`
 - MySQL：`mysql`
 - PostgreSQL：`postgresql`、`postgres`、`pg`
+- 达梦：`dameng`、`dm`
 
 `examples\example-config.yaml` 只应保存占位示例，可以提交到 Git。`config.yaml` 会保存真实数据库账号、密码、主机地址和服务名，已经被 `.gitignore` 忽略，绝对不要提交到 Git。
 
@@ -68,8 +76,10 @@ instances:
 
 ```powershell
 go mod tidy
-go -o mcp-database.exe .
+go build -o mcp-database.exe .
 ```
+
+达梦驱动以独立本地 Module 的形式保存在项目的 `dm` 目录中。源码构建时必须保留该目录；构建完成后的可执行文件运行时不需要额外携带驱动源码。
 
 ## 运行
 
