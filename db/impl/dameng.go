@@ -231,6 +231,38 @@ func (c *damengConnection) QueryContext(ctx context.Context, query string, args 
 	return c.DmConnection.QueryContext(context.WithoutCancel(ctx), query, args)
 }
 
+func (c *damengConnection) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	initialReadOnly := c.ReadOnly
+	tx, err := c.DmConnection.BeginTx(context.WithoutCancel(ctx), opts)
+	if err != nil || initialReadOnly || opts.ReadOnly {
+		return tx, err
+	}
+	return &damengTx{Tx: tx, conn: c}, nil
+}
+
+func (c *damengConnection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.DmConnection.ExecContext(context.WithoutCancel(ctx), query, args)
+}
+
+type damengTx struct {
+	driver.Tx
+	conn *damengConnection
+}
+
+func (tx *damengTx) Rollback() error {
+	// SET TRANSACTION READ ONLY also sets the driver's session flag. This
+	// transaction began without changing session mode, so rollback can clear
+	// the transaction state without sending SP_SET_SESSION_READONLY(0).
+	tx.conn.ReadOnly = false
+	return tx.Tx.Rollback()
+}
+
 func damengSession(conn *sql.Conn) (id int64, socket net.Conn, err error) {
 	err = conn.Raw(func(raw any) error {
 		c := raw.(*damengConnection)
@@ -240,7 +272,7 @@ func damengSession(conn *sql.Conn) (id int64, socket net.Conn, err error) {
 	return id, socket, err
 }
 
-func (d *DamengDriver) startOperation(ctx context.Context) (*sql.Conn, context.Context, func(), error) {
+func (d *DamengDriver) startOperation(ctx context.Context) (*sql.Conn, context.Context, func(discard bool), error) {
 	conn, err := d.db.Conn(ctx)
 	if err != nil {
 		return nil, nil, nil, err
@@ -283,7 +315,7 @@ func (d *DamengDriver) cancelStatement(ctx context.Context, sessionID int64, add
 	}
 	stop := closeSocketOnCancel(ctx, socket)
 	defer stop()
-	_, err = control.ExecContext(context.WithoutCancel(ctx), "CALL SP_CANCEL_SESSION_OPERATION(?)", sessionID)
+	_, err = control.ExecContext(ctx, "CALL SP_CANCEL_SESSION_OPERATION(?)", sessionID)
 	if ctx.Err() != nil {
 		return "cancel_statement", ctx.Err()
 	}
@@ -299,8 +331,21 @@ func (d *DamengDriver) ExecuteSelect(ctx context.Context, query string, maxRows 
 	if err != nil {
 		return nil, nil, false, err
 	}
-	defer release()
-	return readSelect(queryCtx, conn, query, maxRows)
+	discard := false
+	defer func() { release(discard) }()
+	var opts sql.TxOptions
+	if err := conn.Raw(func(raw any) error {
+		physical := raw.(*damengConnection)
+		opts.Isolation = sql.IsolationLevel(physical.IsoLevel)
+		opts.ReadOnly = physical.ReadOnly
+		return nil
+	}); err != nil {
+		return nil, nil, false, err
+	}
+	// The driver's rollback may reset session-wide read-only mode. A session
+	// that started in that mode must not be returned to the pool after rollback.
+	discard = opts.ReadOnly
+	return readSelectInTransaction(ctx, queryCtx, conn, opts, setTransactionReadOnly, query, maxRows, func() { discard = true })
 }
 
 func (d *DamengDriver) DescribeObject(ctx context.Context, schemaName, objectName string) (info any, err error) {
@@ -316,7 +361,7 @@ func (d *DamengDriver) DescribeObject(ctx context.Context, schemaName, objectNam
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer release(false)
 	rows, err := conn.QueryContext(queryCtx, query, strings.ToUpper(schemaName), strings.ToUpper(objectName))
 	if err != nil {
 		return nil, err
@@ -373,7 +418,7 @@ func (d *DamengDriver) GetExecutionPlan(ctx context.Context, query string) (plan
 	if err != nil {
 		return "", err
 	}
-	defer release()
+	defer release(false)
 	rows, err := conn.QueryContext(queryCtx, "EXPLAIN FOR "+query)
 	if err != nil {
 		return "", err

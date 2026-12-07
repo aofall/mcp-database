@@ -110,7 +110,7 @@ This server uses stdio as its MCP transport, so MCP clients such as Claude Deskt
 
 ### execute_select
 
-Executes a read-only SQL query. Only SQL beginning with `SELECT` or `WITH` is accepted.
+Executes SQL beginning with `SELECT` or `WITH`. The tool sends the query after the database starts a read-only transaction and rolls the transaction back after reading the results. Use a least-privilege account and restrict access to stored functions and file operations.
 
 Arguments:
 

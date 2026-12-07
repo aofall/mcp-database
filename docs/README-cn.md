@@ -113,7 +113,7 @@ go build -o mcp-database.exe .
 
 ### execute_select
 
-执行只读 SQL 查询。当前仅允许以 `SELECT` 或 `WITH` 开头的 SQL。
+执行以 `SELECT` 或 `WITH` 开头的 SQL。工具先在数据库中开启只读事务，成功后才发送查询，并在读取结果后回滚事务。账号仍应使用最小权限，尤其要限制可执行的存储函数和文件操作权限。
 
 参数：
 

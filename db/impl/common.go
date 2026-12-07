@@ -82,7 +82,7 @@ func discardConnection(conn *sql.Conn) {
 	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 }
 
-func watchSessionCancellation(ctx context.Context, conn *sql.Conn, database string, cancelStatement func(context.Context) (string, error)) (context.Context, func()) {
+func watchSessionCancellation(ctx context.Context, conn *sql.Conn, database string, cancelStatement func(context.Context) (string, error)) (context.Context, func(discard bool)) {
 	// Keep the physical session alive while the other connection cancels the SQL.
 	queryCtx, cancelQuery := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
@@ -97,9 +97,12 @@ func watchSessionCancellation(ctx context.Context, conn *sql.Conn, database stri
 				time.Since(started).Round(time.Millisecond), ctx.Err(), databaseFailureDetails(err))
 		}
 	})
-	return queryCtx, func() {
+	return queryCtx, func(discard bool) {
 		if !stop() {
 			<-done
+			discard = true
+		}
+		if discard {
 			discardConnection(conn)
 		}
 		cancelQuery()
@@ -173,6 +176,39 @@ func validateReadOnlyQuery(query string, action string) (string, error) {
 		return "", fmt.Errorf("%s only supports SELECT or WITH statements", action)
 	}
 	return query, nil
+}
+
+const setTransactionReadOnly = "SET TRANSACTION READ ONLY"
+
+func readSelectInTransaction(requestCtx, queryCtx context.Context, conn *sql.Conn, opts sql.TxOptions, setupStatement, query string, maxRows int, markDiscard func()) (columns []string, results []map[string]any, truncated bool, err error) {
+	if err := requestCtx.Err(); err != nil {
+		return nil, nil, false, err
+	}
+	tx, err := conn.BeginTx(queryCtx, &opts)
+	if err != nil {
+		markDiscard()
+		return nil, nil, false, fmt.Errorf("begin read-only transaction: %w", err)
+	}
+	defer func() {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil {
+			markDiscard()
+			if err == nil {
+				err = fmt.Errorf("roll back read-only transaction: %w", rollbackErr)
+			}
+		}
+	}()
+	if setupStatement != "" {
+		if err := requestCtx.Err(); err != nil {
+			return nil, nil, false, err
+		}
+		if _, err := tx.ExecContext(queryCtx, setupStatement); err != nil {
+			return nil, nil, false, fmt.Errorf("set transaction read-only: %w", err)
+		}
+	}
+	if err := requestCtx.Err(); err != nil {
+		return nil, nil, false, err
+	}
+	return readSelect(queryCtx, tx, query, maxRows)
 }
 
 func readSelect(ctx context.Context, db queryContextExecutor, query string, maxRows int) (columns []string, results []map[string]any, truncated bool, err error) {

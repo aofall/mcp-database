@@ -96,7 +96,7 @@ func (c *mysqlQueryConnection) QueryContext(ctx context.Context, query string, a
 	return c.Conn.QueryContext(ctx, query, args...)
 }
 
-func (m *MySQLDriver) startOperation(ctx context.Context) (*mysqlQueryConnection, context.Context, func(), error) {
+func (m *MySQLDriver) startOperation(ctx context.Context) (*mysqlQueryConnection, context.Context, func(discard bool), error) {
 	conn, err := m.db.Conn(ctx)
 	if err != nil {
 		return nil, nil, nil, err
@@ -115,9 +115,9 @@ func (m *MySQLDriver) startOperation(ctx context.Context) (*mysqlQueryConnection
 	queryCtx, release := watchSessionCancellation(ctx, conn, "MySQL", func(cancelCtx context.Context) (string, error) {
 		return m.cancelConnection(cancelCtx, id, server, finished)
 	})
-	return &mysqlQueryConnection{Conn: conn, requestCtx: ctx}, queryCtx, func() {
+	return &mysqlQueryConnection{Conn: conn, requestCtx: ctx}, queryCtx, func(discard bool) {
 		close(finished)
-		release()
+		release(discard)
 	}, nil
 }
 
@@ -153,8 +153,8 @@ func (m *MySQLDriver) cancelConnection(ctx context.Context, id uint64, server st
 	return "cancel_connection", err
 }
 
-func (m *MySQLDriver) ExecuteSelect(ctx context.Context, query string, maxRows int) ([]string, []map[string]any, bool, error) {
-	query, err := validateReadOnlyQuery(query, "security violation")
+func (m *MySQLDriver) ExecuteSelect(ctx context.Context, query string, maxRows int) (columns []string, results []map[string]any, truncated bool, err error) {
+	query, err = validateReadOnlyQuery(query, "security violation")
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -162,7 +162,31 @@ func (m *MySQLDriver) ExecuteSelect(ctx context.Context, query string, maxRows i
 	if err != nil {
 		return nil, nil, false, err
 	}
-	defer release()
+	discard := false
+	defer func() { release(discard) }()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, false, err
+	}
+	// Use ExecContext so the driver's context watcher also applies during rollback.
+	if _, err := conn.ExecContext(queryCtx, "START TRANSACTION READ ONLY"); err != nil {
+		discard = true
+		return nil, nil, false, fmt.Errorf("begin read-only transaction: %w", err)
+	}
+	defer func() {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			discard = true
+			if err == nil {
+				err = ctxErr
+			}
+			return
+		}
+		if _, rollbackErr := conn.ExecContext(queryCtx, "ROLLBACK AND NO CHAIN NO RELEASE"); rollbackErr != nil {
+			discard = true
+			if err == nil {
+				err = fmt.Errorf("roll back read-only transaction: %w", rollbackErr)
+			}
+		}
+	}()
 	return readSelect(queryCtx, conn, query, maxRows)
 }
 
@@ -180,7 +204,7 @@ func (m *MySQLDriver) DescribeObject(ctx context.Context, schemaName, objectName
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer release(false)
 	rows, err := conn.QueryContext(queryCtx, query, schemaName, objectName)
 	if err != nil {
 		return nil, err
@@ -226,7 +250,7 @@ func (m *MySQLDriver) GetExecutionPlan(ctx context.Context, query string) (plan 
 	if err != nil {
 		return "", err
 	}
-	defer release()
+	defer release(false)
 	rows, err := conn.QueryContext(queryCtx, "EXPLAIN "+query)
 	if err != nil {
 		return "", err

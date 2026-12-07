@@ -72,7 +72,12 @@ func (p *PostgreSQLDriver) ExecuteSelect(ctx context.Context, query string, maxR
 	if err != nil {
 		return nil, nil, false, err
 	}
-	return readSelect(ctx, p.db, query, maxRows)
+	conn, err := p.db.Conn(ctx)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer conn.Close()
+	return readSelectInTransaction(ctx, ctx, conn, sql.TxOptions{ReadOnly: true}, "", query, maxRows, func() { discardConnection(conn) })
 }
 
 func (p *PostgreSQLDriver) DescribeObject(ctx context.Context, schemaName, objectName string) (info any, err error) {

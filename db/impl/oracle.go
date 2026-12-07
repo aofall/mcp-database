@@ -190,7 +190,14 @@ func (o *OracleDriver) ExecuteSelect(ctx context.Context, query string, maxRows 
 		return nil, nil, false, err
 	}
 	defer release()
-	return readSelect(ctx, conn, query, maxRows)
+	var sessionUser string
+	if err := conn.QueryRowContext(ctx, "SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM SYS.DUAL").Scan(&sessionUser); err != nil {
+		return nil, nil, false, fmt.Errorf("check Oracle session user: %w", err)
+	}
+	if strings.EqualFold(sessionUser, "SYS") {
+		return nil, nil, false, errors.New("Oracle does not enforce read-only transactions for SYS")
+	}
+	return readSelectInTransaction(ctx, ctx, conn, sql.TxOptions{}, setTransactionReadOnly, query, maxRows, func() { discardConnection(conn) })
 }
 
 // DescribeObject 2. DESCRIBE (支持普通表和视图)
