@@ -3,15 +3,158 @@ package impl
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"log"
+	"net"
+	"strconv"
 	"strings"
 	"time"
+
+	"dm"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
+	oraclenet "github.com/sijms/go-ora/v2/network"
 )
+
+const DefaultExecutionTimeout = 30 * time.Second
+
+const databaseStartupTimeout = 10 * time.Second
+const cancelStatementTimeout = time.Second
+
+var (
+	errCancelBackendMismatch    = errors.New("cancellation connection reached a different database server")
+	errCancelSessionUnavailable = errors.New("database session for cancellation is unavailable")
+)
+
+type queryContextExecutor interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
 
 func configurePool(db *sql.DB) {
 	db.SetMaxOpenConns(25)
 	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(5 * time.Minute)
+}
+
+func pingStartupDatabase(ctx context.Context, db *sql.DB) error {
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+		return fmt.Errorf("startup ping: %w", err)
+	}
+	return nil
+}
+
+func closeSocketOnCancel(ctx context.Context, socket net.Conn) func() error {
+	stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
+	return func() error {
+		stopped := stop()
+		ctxErr := ctx.Err()
+		if stopped && ctxErr == nil {
+			return nil
+		}
+		_ = socket.Close()
+		if ctxErr != nil {
+			return ctxErr
+		}
+		return driver.ErrBadConn
+	}
+}
+
+func timeoutMilliseconds(timeout time.Duration, maximum int64) string {
+	if timeout <= 0 {
+		timeout = DefaultExecutionTimeout
+	}
+	return strconv.FormatInt(min(maximum, max(1, timeout.Milliseconds())), 10)
+}
+
+func configureCancellationPool(pool *sql.DB) {
+	pool.SetMaxOpenConns(4)
+	pool.SetMaxIdleConns(0)
+}
+
+func discardConnection(conn *sql.Conn) {
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+}
+
+func watchSessionCancellation(ctx context.Context, conn *sql.Conn, database string, cancelStatement func(context.Context) (string, error)) (context.Context, func()) {
+	// Keep the physical session alive while the other connection cancels the SQL.
+	queryCtx, cancelQuery := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		started := time.Now()
+		defer close(done)
+		defer cancelQuery()
+		cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelStatementTimeout)
+		defer cancel()
+		if stage, err := cancelStatement(cancelCtx); err != nil {
+			log.Printf("%s statement cancellation failed stage=%s elapsed=%s trigger=%q %s", database, stage,
+				time.Since(started).Round(time.Millisecond), ctx.Err(), databaseFailureDetails(err))
+		}
+	})
+	return queryCtx, func() {
+		if !stop() {
+			<-done
+			discardConnection(conn)
+		}
+		cancelQuery()
+		_ = conn.Close()
+	}
+}
+
+func databaseFailureDetails(err error) string {
+	var mysqlErr *mysql.MySQLError
+	var damengErr *dm.DmError
+	var oracleErr *oraclenet.OracleError
+	var networkErr net.Error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "reason=deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "reason=context_canceled"
+	case errors.Is(err, errCancelBackendMismatch):
+		return "reason=backend_mismatch"
+	case errors.Is(err, errCancelSessionUnavailable):
+		return "reason=session_unavailable"
+	case errors.Is(err, driver.ErrBadConn):
+		return "reason=bad_connection"
+	case errors.As(err, &mysqlErr):
+		return fmt.Sprintf("reason=database_error code=%d", mysqlErr.Number)
+	case errors.As(err, &damengErr):
+		return fmt.Sprintf("reason=database_error code=%d", damengErr.ErrCode)
+	case errors.As(err, &oracleErr):
+		return fmt.Sprintf("reason=database_error code=%d", oracleErr.ErrCode)
+	case errors.As(err, &networkErr):
+		if networkErr.Timeout() {
+			return "reason=network_timeout"
+		}
+		return "reason=network_error"
+	default:
+		return fmt.Sprintf("reason=unexpected_error error_type=%T", err)
+	}
+}
+
+func IsStatementTimeout(err error) bool {
+	var mySQLError *mysql.MySQLError
+	if errors.As(err, &mySQLError) {
+		return mySQLError.Number == 3024 || mySQLError.Number == 1969
+	}
+	var oracleError *oraclenet.OracleError
+	if errors.As(err, &oracleError) {
+		return oracleError.ErrCode == 40 || oracleError.ErrCode == 56735
+	}
+	return false
+}
+
+func IsStatementCanceled(err error) bool {
+	var pgError *pgconn.PgError
+	// PostgreSQL uses this SQLSTATE for both statement timeout and external cancellation.
+	return errors.As(err, &pgError) && pgError.Code == "57014"
 }
 
 func closeRows(rows *sql.Rows, errp *error) {
@@ -32,12 +175,7 @@ func validateReadOnlyQuery(query string, action string) (string, error) {
 	return query, nil
 }
 
-func executeSelect(ctx context.Context, db *sql.DB, query string, maxRows int) (columns []string, results []map[string]any, truncated bool, err error) {
-	query, err = validateReadOnlyQuery(query, "security violation")
-	if err != nil {
-		return nil, nil, false, err
-	}
-
+func readSelect(ctx context.Context, db queryContextExecutor, query string, maxRows int) (columns []string, results []map[string]any, truncated bool, err error) {
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, nil, false, err

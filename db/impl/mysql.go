@@ -3,22 +3,28 @@ package impl
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"math"
+	"strconv"
+	"time"
 
 	mysql "github.com/go-sql-driver/mysql"
 )
 
 type MySQLDriver struct {
-	db *sql.DB
+	db         *sql.DB
+	cancelPool *sql.DB
 }
 
 type MySQLConfig struct {
-	User     string
-	Password string
-	Host     string
-	Port     int
-	Database string
-	Charset  string
+	User             string
+	Password         string
+	Host             string
+	Port             int
+	Database         string
+	Charset          string
+	ExecutionTimeout time.Duration
 }
 
 func NewMySQLDriver(cfg MySQLConfig) (*MySQLDriver, error) {
@@ -37,23 +43,127 @@ func NewMySQLDriver(cfg MySQLConfig) (*MySQLDriver, error) {
 	dsn.Params = map[string]string{
 		"charset": charset,
 	}
-
-	db, err := sql.Open("mysql", dsn.FormatDSN())
+	dsn, err := mysql.ParseDSN(dsn.FormatDSN())
 	if err != nil {
 		return nil, err
 	}
-	configurePool(db)
-
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
+	cancelConnector, err := mysql.NewConnector(dsn)
+	if err != nil {
+		return nil, err
+	}
+	dsn.Params = map[string]string{
+		"max_execution_time": timeoutMilliseconds(cfg.ExecutionTimeout, math.MaxUint32),
+	}
+	connector, err := mysql.NewConnector(dsn)
+	if err != nil {
 		return nil, err
 	}
 
-	return &MySQLDriver{db: db}, nil
+	db := sql.OpenDB(connector)
+	ctx, cancel := context.WithTimeout(context.Background(), databaseStartupTimeout)
+	defer cancel()
+	if err := pingStartupDatabase(ctx, db); err != nil {
+		var mySQLError *mysql.MySQLError
+		if !errors.As(err, &mySQLError) || mySQLError.Number != 1193 {
+			return nil, err
+		}
+		// MariaDB and older MySQL versions can still terminate the timed-out connection.
+		db = sql.OpenDB(cancelConnector)
+		if err := pingStartupDatabase(ctx, db); err != nil {
+			return nil, err
+		}
+	}
+	configurePool(db)
+	cancelPool := sql.OpenDB(cancelConnector)
+	configureCancellationPool(cancelPool)
+
+	return &MySQLDriver{db: db, cancelPool: cancelPool}, nil
+}
+
+const mysqlServerIdentity = "CONCAT_WS('/', @@hostname, @@port, @@server_id)"
+const mysqlSessionIdentityQuery = "SELECT CONNECTION_ID(), " + mysqlServerIdentity
+const mysqlNoSuchThreadError = 1094
+
+type mysqlQueryConnection struct {
+	*sql.Conn
+	requestCtx context.Context
+}
+
+func (c *mysqlQueryConnection) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if err := c.requestCtx.Err(); err != nil {
+		return nil, err
+	}
+	return c.Conn.QueryContext(ctx, query, args...)
+}
+
+func (m *MySQLDriver) startOperation(ctx context.Context) (*mysqlQueryConnection, context.Context, func(), error) {
+	conn, err := m.db.Conn(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var id uint64
+	var server string
+	if err := conn.QueryRowContext(ctx, mysqlSessionIdentityQuery).Scan(&id, &server); err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, err
+	}
+	finished := make(chan struct{})
+	queryCtx, release := watchSessionCancellation(ctx, conn, "MySQL", func(cancelCtx context.Context) (string, error) {
+		return m.cancelConnection(cancelCtx, id, server, finished)
+	})
+	return &mysqlQueryConnection{Conn: conn, requestCtx: ctx}, queryCtx, func() {
+		close(finished)
+		release()
+	}, nil
+}
+
+func (m *MySQLDriver) cancelConnection(ctx context.Context, id uint64, server string, finished <-chan struct{}) (string, error) {
+	select {
+	case <-finished:
+		return "", nil
+	default:
+	}
+	control, err := m.cancelPool.Conn(ctx)
+	if err != nil {
+		return "acquire_control_connection", err
+	}
+	defer control.Close()
+	var controlServer string
+	if err := control.QueryRowContext(ctx, "SELECT "+mysqlServerIdentity).Scan(&controlServer); err != nil {
+		return "identify_backend", err
+	}
+	if controlServer != server {
+		return "identify_backend", errCancelBackendMismatch
+	}
+	select {
+	case <-finished:
+		return "", nil
+	default:
+	}
+	// The target connection is reserved until this cancellation completes and is then discarded.
+	_, err = control.ExecContext(ctx, "KILL CONNECTION "+strconv.FormatUint(id, 10))
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == mysqlNoSuchThreadError {
+		return "", nil
+	}
+	return "cancel_connection", err
 }
 
 func (m *MySQLDriver) ExecuteSelect(ctx context.Context, query string, maxRows int) ([]string, []map[string]any, bool, error) {
-	return executeSelect(ctx, m.db, query, maxRows)
+	query, err := validateReadOnlyQuery(query, "security violation")
+	if err != nil {
+		return nil, nil, false, err
+	}
+	conn, queryCtx, release, err := m.startOperation(ctx)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer release()
+	return readSelect(queryCtx, conn, query, maxRows)
 }
 
 func (m *MySQLDriver) DescribeObject(ctx context.Context, schemaName, objectName string) (info any, err error) {
@@ -66,7 +176,12 @@ func (m *MySQLDriver) DescribeObject(ctx context.Context, schemaName, objectName
 		  AND table_name = ?
 		ORDER BY ordinal_position`
 
-	rows, err := m.db.QueryContext(ctx, query, schemaName, objectName)
+	conn, queryCtx, release, err := m.startOperation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	rows, err := conn.QueryContext(queryCtx, query, schemaName, objectName)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +222,12 @@ func (m *MySQLDriver) GetExecutionPlan(ctx context.Context, query string) (plan 
 		return "", err
 	}
 
-	rows, err := m.db.QueryContext(ctx, "EXPLAIN "+query)
+	conn, queryCtx, release, err := m.startOperation(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	rows, err := conn.QueryContext(queryCtx, "EXPLAIN "+query)
 	if err != nil {
 		return "", err
 	}
@@ -117,7 +237,7 @@ func (m *MySQLDriver) GetExecutionPlan(ctx context.Context, query string) (plan 
 }
 
 func (m *MySQLDriver) Close() error {
-	return m.db.Close()
+	return errors.Join(m.db.Close(), m.cancelPool.Close())
 }
 
 func nullableInt(v sql.NullInt64) any {

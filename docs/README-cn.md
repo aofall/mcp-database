@@ -45,6 +45,7 @@ instances:
     port: 3306
     database: "YOUR_DATABASE"
     charset: "utf8mb4"
+    executionTimeout: "30s"
 
   dev_pg:
     type: "pg"
@@ -69,6 +70,15 @@ instances:
 - MySQL：`mysql`
 - PostgreSQL：`postgresql`、`postgres`、`pg`
 - 达梦：`dameng`、`dm`
+
+每个实例可设置 `executionTimeout`，例如 `"500ms"`、`"30s"` 或 `"2m"`。缺省时默认 **30 秒**，解析时会忽略首尾空白，仅接受正数时长。该时限适用于 `execute_select`、`describe_object` 和 `get_execution_plan`，涵盖等待连接、执行 SQL 和读取结果。达到时限时，工具错误会显示实例、工具名和配置时限，已读取的部分结果将被丢弃。
+
+启动时，每个数据库实例使用独立的 **10 秒**连接探测预算。
+
+PostgreSQL 的会话级 `statement_timeout` 保留 100 毫秒的服务端兜底余量，MCP 仍按配置时限发出取消。
+支持 `max_execution_time` 的 MySQL 使用该会话参数。应用触发取消时，会通过同账号的独立连接发出 `KILL CONNECTION`，终止本次操作独占的服务端会话，并丢弃该连接。
+达梦通过独立连接调用 `SP_CANCEL_SESSION_OPERATION`，需要数据库允许该账号取消目标会话的操作。为确保取消命令指向正在执行的会话，达梦适配层关闭驱动内部重连和读写分离，连接失效后由连接池重新建立。
+Oracle 执行期间使用驱动的协议中断，取数阻塞时会断开连接。若需要数据库端独立强制执行 Oracle 时限，可由 DBA 为 MCP 账号配置 Resource Manager 的 `SWITCH_ELAPSED_TIME` 和 `CANCEL_SQL`。
 
 `examples\example-config.yaml` 只应保存占位示例，可以提交到 Git。`config.yaml` 会保存真实数据库账号、密码、主机地址和服务名，已经被 `.gitignore` 忽略，绝对不要提交到 Git。
 

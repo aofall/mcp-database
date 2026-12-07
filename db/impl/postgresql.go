@@ -4,23 +4,28 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
+
+const postgreSQLStatementTimeoutGrace = 100 * time.Millisecond
 
 type PostgreSQLDriver struct {
 	db *sql.DB
 }
 
 type PostgreSQLConfig struct {
-	User     string
-	Password string
-	Host     string
-	Port     int
-	Database string
-	SSLMode  string
+	User             string
+	Password         string
+	Host             string
+	Port             int
+	Database         string
+	SSLMode          string
+	ExecutionTimeout time.Duration
 }
 
 func NewPostgreSQLDriver(cfg PostgreSQLConfig) (*PostgreSQLDriver, error) {
@@ -37,6 +42,14 @@ func NewPostgreSQLDriver(cfg PostgreSQLConfig) (*PostgreSQLDriver, error) {
 	}
 	values := dsn.Query()
 	values.Set("sslmode", sslMode)
+	timeout := cfg.ExecutionTimeout
+	if timeout <= 0 {
+		timeout = DefaultExecutionTimeout
+	}
+	maxTimeout := time.Duration(math.MaxInt32) * time.Millisecond
+	// Keep a server-side limit even if the client cannot send its cancellation.
+	serverTimeout := min(timeout, maxTimeout-postgreSQLStatementTimeoutGrace) + postgreSQLStatementTimeoutGrace
+	values.Set("statement_timeout", timeoutMilliseconds(serverTimeout, math.MaxInt32))
 	dsn.RawQuery = values.Encode()
 
 	db, err := sql.Open("pgx", dsn.String())
@@ -45,8 +58,9 @@ func NewPostgreSQLDriver(cfg PostgreSQLConfig) (*PostgreSQLDriver, error) {
 	}
 	configurePool(db)
 
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), databaseStartupTimeout)
+	defer cancel()
+	if err := pingStartupDatabase(ctx, db); err != nil {
 		return nil, err
 	}
 
@@ -54,7 +68,11 @@ func NewPostgreSQLDriver(cfg PostgreSQLConfig) (*PostgreSQLDriver, error) {
 }
 
 func (p *PostgreSQLDriver) ExecuteSelect(ctx context.Context, query string, maxRows int) ([]string, []map[string]any, bool, error) {
-	return executeSelect(ctx, p.db, query, maxRows)
+	query, err := validateReadOnlyQuery(query, "security violation")
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return readSelect(ctx, p.db, query, maxRows)
 }
 
 func (p *PostgreSQLDriver) DescribeObject(ctx context.Context, schemaName, objectName string) (info any, err error) {

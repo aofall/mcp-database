@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	"mcp-database/db"
 
@@ -102,6 +104,28 @@ func main() {
 
 // ----------------- 工具执行逻辑 -----------------
 
+func databaseToolError(instance, tool, prefix string, started time.Time, err error) *mcp.CallToolResult {
+	var timeout *db.ExecutionTimeoutError
+	switch {
+	case errors.As(err, &timeout):
+		log.Printf("database execution timed out instance=%q tool=%s limit=%s elapsed=%s", instance, tool, timeout.Limit, time.Since(started).Round(time.Millisecond))
+		message := fmt.Sprintf("Database operation timed out on instance %q while running %q (configured limit %s).", instance, tool, timeout.Limit)
+		if tool == "execute_select" {
+			message += " Narrow the query scope or review its execution plan before retrying."
+		}
+		return mcp.NewToolResultError(message)
+	case errors.Is(err, db.ErrStatementCanceled):
+		log.Printf("database canceled statement instance=%q tool=%s sqlstate=57014 elapsed=%s", instance, tool, time.Since(started).Round(time.Millisecond))
+		return mcp.NewToolResultError(fmt.Sprintf("Database canceled the statement on instance %q while running %q.", instance, tool))
+	case errors.Is(err, context.Canceled):
+		return mcp.NewToolResultError(fmt.Sprintf("Database operation canceled on instance %q while running %q.", instance, tool))
+	case errors.Is(err, context.DeadlineExceeded):
+		return mcp.NewToolResultError(fmt.Sprintf("Request deadline exceeded on instance %q while running %q.", instance, tool))
+	default:
+		return mcp.NewToolResultError(fmt.Sprintf("%s: %v", prefix, err))
+	}
+}
+
 func utilExecuteSelect(manager *db.InstanceManager) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		instance, err := request.RequireString("instance")
@@ -119,9 +143,10 @@ func utilExecuteSelect(manager *db.InstanceManager) server.ToolHandlerFunc {
 		}
 
 		// 触发查询，设置阈值为 50 行
+		started := time.Now()
 		_, rows, truncated, err := driver.ExecuteSelect(ctx, sqlQuery, 50)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("SQL Error: %v", err)), nil
+			return databaseToolError(instance, "execute_select", "SQL Error", started, err), nil
 		}
 
 		resp := make(map[string]any)
@@ -158,9 +183,10 @@ func utilDescribe(manager *db.InstanceManager) server.ToolHandlerFunc {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
+		started := time.Now()
 		info, err := driver.DescribeObject(ctx, schemaName, objName)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("DB Error: %v", err)), nil
+			return databaseToolError(instance, "describe_object", "DB Error", started, err), nil
 		}
 
 		jsonBytes, err := json.MarshalIndent(info, "", "  ")
@@ -187,9 +213,10 @@ func utilExplain(manager *db.InstanceManager) server.ToolHandlerFunc {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
+		started := time.Now()
 		planText, err := driver.GetExecutionPlan(ctx, sqlQuery)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Explain Error: %v", err)), nil
+			return databaseToolError(instance, "get_execution_plan", "Explain Error", started, err), nil
 		}
 
 		return mcp.NewToolResultText(planText), nil

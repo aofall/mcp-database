@@ -45,6 +45,7 @@ instances:
     port: 3306
     database: "YOUR_DATABASE"
     charset: "utf8mb4"
+    executionTimeout: "30s"
 
   dev_pg:
     type: "pg"
@@ -69,6 +70,12 @@ Supported database types:
 - MySQL: `mysql`
 - PostgreSQL: `postgresql`, `postgres`, `pg`
 - Dameng: `dameng`, `dm`
+
+Each instance accepts an optional `executionTimeout`, such as `"500ms"`, `"30s"`, or `"2m"`. It defaults to **30 seconds** and accepts only positive durations. Leading and trailing whitespace is ignored. It applies to `execute_select`, `describe_object`, and `get_execution_plan`, covering pool waits, SQL execution, and result fetching. A timeout returns a tool error with the instance, tool name, and configured limit. Partial results are discarded.
+
+Each instance has a separate **10-second** connection probe budget at startup.
+
+PostgreSQL's session-level `statement_timeout` includes a 100 ms grace period as a server-side fallback. MCP issues cancellation at the configured deadline. MySQL uses `max_execution_time` where available. When the application cancels a MySQL operation, it sends `KILL CONNECTION` over a separate connection with the same account to terminate the session reserved for the operation, then discards the target connection. Dameng uses a separate connection to call `SP_CANCEL_SESSION_OPERATION` and requires permission to cancel the target session's operation. The Dameng adapter disables driver-level reconnection and read/write splitting to keep cancellation tied to the session executing the query. The pool replaces failed connections. Oracle uses the driver's protocol break during execution and closes the connection to unblock fetching. For independent server-side enforcement on Oracle, a DBA can configure `SWITCH_ELAPSED_TIME` with `CANCEL_SQL` in Resource Manager for the MCP account.
 
 `examples\example-config.yaml` should contain placeholders only and is safe to commit. `config.yaml` contains real database usernames, passwords, hosts, and service names. It is ignored by `.gitignore` and must never be committed.
 

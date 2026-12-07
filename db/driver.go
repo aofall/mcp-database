@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"mcp-database/db/impl"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -28,11 +29,12 @@ type AppConfig struct {
 
 // CommonConfig 数据库通用配置项
 type CommonConfig struct {
-	Type     string `yaml:"type" json:"type"`
-	User     string `yaml:"user" json:"user"`
-	Password string `yaml:"password" json:"password"`
-	Host     string `yaml:"host" json:"host"`
-	Port     int    `yaml:"port" json:"port"`
+	Type             string `yaml:"type" json:"type"`
+	User             string `yaml:"user" json:"user"`
+	Password         string `yaml:"password" json:"password"`
+	Host             string `yaml:"host" json:"host"`
+	Port             int    `yaml:"port" json:"port"`
+	ExecutionTimeout string `yaml:"executionTimeout,omitempty" json:"executionTimeout,omitempty"`
 }
 
 type OracleConfig struct {
@@ -58,67 +60,96 @@ type DamengConfig struct {
 
 // NewDriver 工厂方法：根据类型实例化具体的驱动
 func NewDriver(node yaml.Node) (DBDriver, string, error) {
-	var common CommonConfig
-	if err := node.Decode(&common); err != nil {
+	// Preserve the distinction between an omitted timeout and an explicit YAML null.
+	var header struct {
+		Type             string    `yaml:"type"`
+		ExecutionTimeout yaml.Node `yaml:"executionTimeout"`
+	}
+	if err := node.Decode(&header); err != nil {
 		return nil, "", fmt.Errorf("decode common config: %w", err)
 	}
 
-	dbType := strings.ToLower(strings.TrimSpace(common.Type))
+	dbType := strings.ToLower(strings.TrimSpace(header.Type))
+	timeout, err := parseExecutionTimeout(header.ExecutionTimeout)
+	if err != nil {
+		return nil, dbType, err
+	}
+	driver, err := newDriver(node, dbType, timeout)
+	if err != nil {
+		return nil, dbType, err
+	}
+	return &executionTimeoutDriver{DBDriver: driver, timeout: timeout}, dbType, nil
+}
+
+func parseExecutionTimeout(node yaml.Node) (time.Duration, error) {
+	if node.Kind == 0 {
+		return impl.DefaultExecutionTimeout, nil
+	}
+	var value string
+	if err := node.Decode(&value); err != nil {
+		return 0, fmt.Errorf("executionTimeout must be a positive duration, for example 30s")
+	}
+	timeout, err := time.ParseDuration(strings.TrimSpace(value))
+	if err != nil || timeout <= 0 {
+		return 0, fmt.Errorf("executionTimeout must be a positive duration, for example 30s")
+	}
+	return timeout, nil
+}
+
+func newDriver(node yaml.Node, dbType string, timeout time.Duration) (DBDriver, error) {
 	switch dbType {
 	case "oracle":
 		var cfg OracleConfig
 		if err := node.Decode(&cfg); err != nil {
-			return nil, dbType, fmt.Errorf("decode oracle config: %w", err)
+			return nil, fmt.Errorf("decode oracle config: %w", err)
 		}
-		driver, err := impl.NewOracleDriver(impl.OracleConfig{
+		return impl.NewOracleDriver(impl.OracleConfig{
 			User:        cfg.User,
 			Password:    cfg.Password,
 			Host:        cfg.Host,
 			Port:        cfg.Port,
 			ServiceName: cfg.ServiceName,
 		})
-		return driver, dbType, err
 	case "mysql":
 		var cfg MySQLConfig
 		if err := node.Decode(&cfg); err != nil {
-			return nil, dbType, fmt.Errorf("decode mysql config: %w", err)
+			return nil, fmt.Errorf("decode mysql config: %w", err)
 		}
-		driver, err := impl.NewMySQLDriver(impl.MySQLConfig{
-			User:     cfg.User,
-			Password: cfg.Password,
-			Host:     cfg.Host,
-			Port:     cfg.Port,
-			Database: cfg.Database,
-			Charset:  cfg.Charset,
+		return impl.NewMySQLDriver(impl.MySQLConfig{
+			User:             cfg.User,
+			Password:         cfg.Password,
+			Host:             cfg.Host,
+			Port:             cfg.Port,
+			Database:         cfg.Database,
+			Charset:          cfg.Charset,
+			ExecutionTimeout: timeout,
 		})
-		return driver, dbType, err
 	case "postgresql", "postgres", "pg":
 		var cfg PostgreSQLConfig
 		if err := node.Decode(&cfg); err != nil {
-			return nil, dbType, fmt.Errorf("decode postgresql config: %w", err)
+			return nil, fmt.Errorf("decode postgresql config: %w", err)
 		}
-		driver, err := impl.NewPostgreSQLDriver(impl.PostgreSQLConfig{
-			User:     cfg.User,
-			Password: cfg.Password,
-			Host:     cfg.Host,
-			Port:     cfg.Port,
-			Database: cfg.Database,
-			SSLMode:  cfg.SSLMode,
+		return impl.NewPostgreSQLDriver(impl.PostgreSQLConfig{
+			User:             cfg.User,
+			Password:         cfg.Password,
+			Host:             cfg.Host,
+			Port:             cfg.Port,
+			Database:         cfg.Database,
+			SSLMode:          cfg.SSLMode,
+			ExecutionTimeout: timeout,
 		})
-		return driver, dbType, err
 	case "dameng", "dm":
 		var cfg DamengConfig
 		if err := node.Decode(&cfg); err != nil {
-			return nil, dbType, fmt.Errorf("decode dameng config: %w", err)
+			return nil, fmt.Errorf("decode dameng config: %w", err)
 		}
-		driver, err := impl.NewDamengDriver(impl.DamengConfig{
+		return impl.NewDamengDriver(impl.DamengConfig{
 			User:     cfg.User,
 			Password: cfg.Password,
 			Host:     cfg.Host,
 			Port:     cfg.Port,
 		})
-		return driver, dbType, err
 	default:
-		return nil, dbType, fmt.Errorf("unsupported database type: %s", common.Type)
+		return nil, fmt.Errorf("unsupported database type: %s", dbType)
 	}
 }

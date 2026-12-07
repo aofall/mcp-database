@@ -1,6 +1,7 @@
 instances:
   # Copy this file to config.yaml and fill in real connection details locally.
   # Do not commit config.yaml, because it contains database credentials.
+  # executionTimeout is optional per instance and defaults to 30s.
 
   dev_oracle:
     type: "oracle"
@@ -18,6 +19,7 @@ instances:
     port: 3306
     database: "YOUR_DATABASE"
     charset: "utf8mb4"
+    executionTimeout: "30s"
 
   dev_dameng:
     # Supported values: "dameng", "dm"
